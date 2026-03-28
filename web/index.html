@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Air Piano — Musician Theory</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #050508; overflow: hidden;
+      width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #container { position: relative; }
+    video { display: none; }
+    canvas { display: block; max-width: 100vw; max-height: 100vh; }
+
+    /* ── Start overlay ── */
+    #overlay {
+      position: absolute; inset: 0; z-index: 10;
+      display: flex; flex-direction: column; gap: 10px;
+      align-items: center; justify-content: center;
+      background: linear-gradient(160deg, #08081a 0%, #0d0d1f 60%, #080810 100%);
+      color: #fff;
+    }
+    .brand {
+      font-size: 0.78rem; letter-spacing: 0.18em; text-transform: uppercase;
+      color: rgba(120, 170, 255, 0.55); margin-bottom: 6px;
+    }
+    #overlay h1 {
+      font-size: 2.6rem; font-weight: 700; letter-spacing: -1px;
+      background: linear-gradient(135deg, #c8d8ff 0%, #8ab0ff 50%, #a78bfa 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    #overlay .sub {
+      color: rgba(180, 190, 220, 0.55); font-size: 0.9rem;
+      margin-top: 2px; margin-bottom: 14px;
+    }
+    #startBtn {
+      padding: 0.75rem 2.6rem; font-size: 1rem; font-weight: 600;
+      background: linear-gradient(135deg, #4a7fff, #7c5cfc);
+      color: #fff; border: none; border-radius: 100px;
+      cursor: pointer; letter-spacing: 0.03em;
+      box-shadow: 0 4px 24px rgba(100, 130, 255, 0.35);
+      transition: opacity 0.15s, transform 0.12s;
+    }
+    #startBtn:hover:not(:disabled) { opacity: 0.88; transform: translateY(-1px); }
+    #startBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+    #status { color: rgba(180, 190, 220, 0.4); font-size: 0.82rem; min-height: 1.2em; margin-top: 6px; }
+    .divider {
+      width: 48px; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(120, 140, 255, 0.3), transparent);
+      margin: 4px 0;
+    }
+  </style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="overlay">
+    <p class="brand">musiciantheory.com</p>
+    <h1>Air Piano</h1>
+    <p class="sub">Hold your hand up to the camera — fingertips play the keys</p>
+    <div class="divider"></div>
+    <button id="startBtn">Launch</button>
+    <p id="status"></p>
+  </div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ─── Note frequencies (Hz) ───────────────────────────────────────────────────
+const FREQS = {
+  C4:261.63,'C#4':277.18,D4:293.66,'D#4':311.13,E4:329.63,F4:349.23,
+  'F#4':369.99,G4:392.00,'G#4':415.30,A4:440.00,'A#4':466.16,B4:493.88,
+  C5:523.25,'C#5':554.37,D5:587.33,'D#5':622.25,E5:659.25,F5:698.46,
+  'F#5':739.99,G5:783.99,'G#5':830.61,A5:880.00,'A#5':932.33,B5:987.77,
+};
+const WHITE_NAMES = ['C','D','E','F','G','A','B'];
+const BLACK_SLOTS = [['C#',1],['D#',2],['F#',4],['G#',5],['A#',6]];
+const TIP_IDS     = [4, 8, 12, 16, 20];
+
+// ─── Audio ────────────────────────────────────────────────────────────────────
+const SR = 44100, DUR = 1.8, NSAMP = Math.floor(SR * DUR);
+let audioCtx = null;
+const audioBuffers = {};
+
+function bakeAllNotes() {
+  for (const [note, freq] of Object.entries(FREQS)) {
+    const buf = audioCtx.createBuffer(2, NSAMP, SR);
+    const L = buf.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < NSAMP; i++) {
+      const t = i / SR, env = Math.exp(-3.2 * t);
+      const s = (0.50*Math.sin(2*Math.PI*    freq*t) + 0.25*Math.sin(2*Math.PI*2*freq*t) +
+                 0.13*Math.sin(2*Math.PI*3*freq*t) + 0.07*Math.sin(2*Math.PI*4*freq*t) +
+                 0.03*Math.sin(2*Math.PI*5*freq*t)) * env;
+      L[i] = s; if (Math.abs(s) > peak) peak = Math.abs(s);
+    }
+    const scale = peak > 0 ? 0.82 / peak : 0;
+    const R = buf.getChannelData(1);
+    for (let i = 0; i < NSAMP; i++) { L[i] *= scale; R[i] = L[i]; }
+    audioBuffers[note] = buf;
+  }
+}
+
+function playNote(note) {
+  if (!audioCtx || !audioBuffers[note]) return;
+  const src = audioCtx.createBufferSource();
+  src.buffer = audioBuffers[note];
+  src.connect(audioCtx.destination);
+  src.start();
+}
+
+// ─── Canvas helpers ───────────────────────────────────────────────────────────
+// Rounded-bottom rectangle (top corners are square — keys sit flush with panel top)
+function keyShape(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + w, y);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y);
+  ctx.closePath();
+}
+
+// Fully rounded rect (for note pills in HUD)
+function pill(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ─── Piano ────────────────────────────────────────────────────────────────────
+const KEY_Y    = 0;    // flush with top edge
+const WHITE_H  = 280;  // taller keys
+const BH_RATIO = 0.60;
+const BW_RATIO = 0.58;
+
+class Piano {
+  constructor(frameW, startOctave = 4, numOctaves = 2) {
+    this.frameW = frameW; this.keys = [];
+    this.prevTouched = new Set(); this.activeNotes = [];
+    this._build(startOctave, numOctaves);
+  }
+
+  _build(startOctave, numOctaves) {
+    const nWhite = 7 * numOctaves;
+    const ww = this.frameW / nWhite;
+    const bw = Math.max(Math.floor(ww * BW_RATIO), 10);
+    const bh = Math.floor(WHITE_H * BH_RATIO);
+    const white = [], black = [];
+
+    for (let oi = 0; oi < numOctaves; oi++) {
+      const oct = startOctave + oi, base = oi * 7;
+      for (let wi = 0; wi < 7; wi++) {
+        const note = WHITE_NAMES[wi] + oct;
+        white.push({ note, x: (base + wi) * ww, y: KEY_Y, w: ww - 1, h: WHITE_H, isBlack: false, pressed: false });
+      }
+      for (const [name, slot] of BLACK_SLOTS) {
+        const note = name + oct, cx = (base + slot) * ww;
+        black.push({ note, x: cx - bw / 2, y: KEY_Y, w: bw, h: bh, isBlack: true, pressed: false });
+      }
+    }
+    this.keys = [...white, ...black];
+  }
+
+  checkTouch(tips) {
+    for (const k of this.keys) k.pressed = false;
+    const touched = new Set();
+    for (const [fx, fy] of tips) {
+      let hit = null;
+      for (const k of this.keys)
+        if (k.isBlack && fx >= k.x && fx <= k.x+k.w && fy >= k.y && fy <= k.y+k.h) { hit = k; break; }
+      if (!hit)
+        for (const k of this.keys)
+          if (!k.isBlack && fx >= k.x && fx <= k.x+k.w && fy >= k.y && fy <= k.y+k.h) { hit = k; break; }
+      if (hit) {
+        hit.pressed = true; touched.add(hit.note);
+        if (!this.prevTouched.has(hit.note)) playNote(hit.note);
+      }
+    }
+    this.prevTouched = touched;
+    this.activeNotes = this.keys.filter(k => k.pressed).map(k => k.note);
+  }
+
+  draw(ctx, W, H) {
+    const panelH = KEY_Y + WHITE_H + 1;
+
+    // Panel: gradient from opaque dark at top fading to transparent
+    const panelGrad = ctx.createLinearGradient(0, 0, 0, panelH);
+    panelGrad.addColorStop(0,   'rgba(5, 5, 18, 0.78)');
+    panelGrad.addColorStop(0.7, 'rgba(5, 5, 18, 0.42)');
+    panelGrad.addColorStop(1,   'rgba(5, 5, 18, 0.10)');
+    ctx.fillStyle = panelGrad;
+    ctx.fillRect(0, 0, W, panelH);
+
+    // ── White keys ────────────────────────────────────────────────────────────
+    for (const k of this.keys) {
+      if (k.isBlack) continue;
+      const kx = k.x + 1, ky = k.y, kw = k.w - 2, kh = k.h;
+
+      if (k.pressed) {
+        ctx.shadowColor = 'rgba(110, 190, 255, 0.9)';
+        ctx.shadowBlur  = 28;
+      }
+
+      // Fill gradient
+      const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
+      if (k.pressed) {
+        grad.addColorStop(0, 'rgba(140, 215, 255, 0.72)');
+        grad.addColorStop(1, 'rgba(70,  160, 230, 0.38)');
+      } else {
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0.18)');
+        grad.addColorStop(1, 'rgba(200, 215, 255, 0.06)');
+      }
+      ctx.fillStyle = grad;
+      keyShape(ctx, kx, ky, kw, kh, 5);
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+
+      // Border
+      ctx.strokeStyle = k.pressed ? 'rgba(140, 210, 255, 0.55)' : 'rgba(255, 255, 255, 0.13)';
+      ctx.lineWidth   = 1;
+      keyShape(ctx, kx, ky, kw, kh, 5);
+      ctx.stroke();
+
+      // Top shine line
+      ctx.strokeStyle = k.pressed ? 'rgba(220, 245, 255, 0.7)' : 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth   = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(kx + 4, ky + 1);
+      ctx.lineTo(kx + kw - 4, ky + 1);
+      ctx.stroke();
+
+      // Note label
+      ctx.fillStyle = k.pressed ? 'rgba(220, 245, 255, 0.95)' : 'rgba(200, 215, 255, 0.38)';
+      ctx.font      = `${Math.max(10, Math.floor(kw * 0.3))}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(k.note.replace(/\d/, ''), kx + kw / 2, ky + kh - 10);
+    }
+
+    // ── Black keys ────────────────────────────────────────────────────────────
+    for (const k of this.keys) {
+      if (!k.isBlack) continue;
+
+      if (k.pressed) {
+        ctx.shadowColor = 'rgba(160, 110, 255, 0.95)';
+        ctx.shadowBlur  = 22;
+      }
+
+      const grad = ctx.createLinearGradient(k.x, k.y, k.x, k.y + k.h);
+      if (k.pressed) {
+        grad.addColorStop(0, 'rgba(155, 100, 255, 0.95)');
+        grad.addColorStop(1, 'rgba(90,  55, 210, 0.80)');
+      } else {
+        grad.addColorStop(0, 'rgba(22, 18, 40, 0.95)');
+        grad.addColorStop(1, 'rgba(8,  6, 20, 0.88)');
+      }
+      ctx.fillStyle = grad;
+      keyShape(ctx, k.x, k.y, k.w, k.h, 3);
+      ctx.fill();
+
+      ctx.shadowBlur  = 0;
+      ctx.strokeStyle = k.pressed ? 'rgba(180, 140, 255, 0.65)' : 'rgba(255, 255, 255, 0.09)';
+      ctx.lineWidth   = 1;
+      keyShape(ctx, k.x, k.y, k.w, k.h, 3);
+      ctx.stroke();
+    }
+
+    // Thin separator line at bottom of piano
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.lineWidth   = 1;
+    ctx.beginPath(); ctx.moveTo(0, panelH); ctx.lineTo(W, panelH); ctx.stroke();
+
+    // ── HUD bar ───────────────────────────────────────────────────────────────
+    const barH = 46;
+    const barGrad = ctx.createLinearGradient(0, H - barH, 0, H);
+    barGrad.addColorStop(0, 'rgba(4, 4, 16, 0.88)');
+    barGrad.addColorStop(1, 'rgba(4, 4, 14, 0.96)');
+    ctx.fillStyle = barGrad;
+    ctx.fillRect(0, H - barH, W, barH);
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.lineWidth   = 1;
+    ctx.beginPath(); ctx.moveTo(0, H - barH); ctx.lineTo(W, H - barH); ctx.stroke();
+
+    // Active note pills
+    ctx.font = 'bold 12px monospace';
+    let px = 14;
+    for (const note of this.activeNotes) {
+      const tw = ctx.measureText(note).width + 18;
+      ctx.fillStyle = 'rgba(110, 190, 255, 0.15)';
+      pill(ctx, px, H - barH + 12, tw, 22, 5);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(110, 190, 255, 0.40)';
+      ctx.lineWidth   = 1;
+      pill(ctx, px, H - barH + 12, tw, 22, 5);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(160, 225, 255, 0.92)';
+      ctx.textAlign  = 'left';
+      ctx.fillText(note, px + 9, H - barH + 28);
+      px += tw + 6;
+    }
+
+    // Brand watermark (center)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.font      = '11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('musiciantheory.com', W / 2, H - barH + 29);
+
+    // ESC hint
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.20)';
+    ctx.font      = '10px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('ESC to quit', W - 14, H - barH + 29);
+  }
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+const video     = document.getElementById('video');
+const canvas    = document.getElementById('canvas');
+const ctx       = canvas.getContext('2d');
+const overlayEl = document.getElementById('overlay');
+const startBtn  = document.getElementById('startBtn');
+const statusEl  = document.getElementById('status');
+
+let handLandmarker = null, piano = null;
+let running = false, lastVideoTime = -1, lastFlippedLms = null;
+
+document.addEventListener('keydown', e => {
+  if ((e.key === 'Escape' || e.key === 'q' || e.key === 'Q') && running) stop();
+});
+
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  try {
+    setStatus('Starting camera…');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await new Promise(r => video.addEventListener('loadedmetadata', r, { once: true }));
+    await video.play();
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+
+    setStatus('Loading MediaPipe…');
+    const vision = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+    );
+    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate: 'GPU',
+      },
+      runningMode: 'VIDEO', numHands: 1,
+      minHandDetectionConfidence: 0.7,
+      minHandPresenceConfidence: 0.7,
+      minTrackingConfidence: 0.7,
+    });
+
+    setStatus('Baking sounds…');
+    audioCtx = new AudioContext();
+    await audioCtx.resume();
+    await new Promise(r => setTimeout(r, 16));
+    bakeAllNotes();
+
+    piano = new Piano(canvas.width);
+    overlayEl.style.display = 'none';
+    running = true;
+    requestAnimationFrame(loop);
+  } catch (err) {
+    setStatus('Error: ' + err.message);
+    startBtn.disabled = false;
+  }
+});
+
+function stop() {
+  running = false;
+  video.srcObject?.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  overlayEl.style.display = 'flex';
+  startBtn.disabled = false;
+  setStatus('');
+}
+function setStatus(msg) { statusEl.textContent = msg; }
+
+function loop(ts) {
+  if (!running) return;
+  const W = canvas.width, H = canvas.height;
+
+  // Mirror webcam
+  ctx.save();
+  ctx.translate(W, 0); ctx.scale(-1, 1);
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+
+  // Cinematic vignette
+  const vig = ctx.createRadialGradient(W/2, H/2, H*0.22, W/2, H/2, H*0.82);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,5,0.52)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, W, H);
+
+  // Hand detection
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = handLandmarker.detectForVideo(video, ts);
+    lastFlippedLms = res.landmarks?.length
+      ? res.landmarks[0].map(lm => ({ fx: (1 - lm.x) * W, fy: lm.y * H }))
+      : null;
+  }
+
+  const tips = lastFlippedLms ? TIP_IDS.map(i => [lastFlippedLms[i].fx, lastFlippedLms[i].fy]) : [];
+  piano.checkTouch(tips);
+  piano.draw(ctx, W, H);
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
